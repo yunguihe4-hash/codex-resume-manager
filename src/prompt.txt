@@ -1,0 +1,1 @@
+Continue the interrupted task in this session within the existing instructions and permissions. Check the current state first. Avoid repeating completed work. If the task is complete, stop. If a decision or approval is required, wait for the user.

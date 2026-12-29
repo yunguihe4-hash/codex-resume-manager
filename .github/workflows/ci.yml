@@ -1,0 +1,21 @@
+name: CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install desktop and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-venv python3-gi python3-websockets gir1.2-gtk-3.0 librsvg2-common fonts-noto-cjk xdg-user-dirs xvfb xauth
+      - name: Run isolated scheduling, installation and GTK tests
+        run: bash tests/run.sh
