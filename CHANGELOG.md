@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.0.1 · 2026-12-31
+
+- Keep repeated future quota resets and use bounded backoff for denials near a reset. Share the resulting deadline across batches. Honor new windows and stop on unknown weekly resets.
+- Exclude setup events, prompt echoes and quota metadata from work evidence. Preserve a single effective resume after quota-only denials.
+- Show reset history, denial count, last call, wait reason and countdown in the Simplified Chinese desktop interface. Existing saved deadlines remain unchanged on upgrade.
+- Publish English project documentation and add isolated scheduler and native shared-server retry tests.
+
 ## 2.0.0 · 2026-12-30
 
 - Verify the official 0.180.0 shared writer and resume through the original server. Queue independent writers until release.

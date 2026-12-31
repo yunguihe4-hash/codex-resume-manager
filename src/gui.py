@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 import datetime as dt
+import math
 import os, sys, time, threading, json, re
 import gi
 
@@ -678,7 +679,7 @@ class Window(G.Window):
             self.reset_label.set_text(f"额度刷新   {display}   ·   {suffix}")
             if looping:
                 self.strategy.set_text(
-                    "再次耗尽后按刷新时间加 %d 分钟恢复，未知时从耗尽起等待 %g 小时。"
+                    "刷新后延迟 %d 分钟。边界拒绝短间隔退避，其他未知时间备用等待 %g 小时。"
                     % (p["buffer"] // 60, p["fallback"] / 3600)
                 )
             else:
@@ -818,11 +819,10 @@ class Window(G.Window):
             )
         if not p["loop"] and all("starts" in t for t in p["targets"].values()):
             txt.append("单次保留一次有效续跑。未产生工作的额度拒绝将等待新窗口。")
-        if p["loop"]:
-            txt.append(
-                "再次耗尽后优先使用新刷新时间。无法识别时从耗尽起等待 %g 小时。"
-                % (p["fallback"] / 3600)
-            )
+        txt.append(
+            "再次受限时优先等待服务器时间。刷新边界附近短间隔退避，最多 8 次。"
+            "其他未知恢复时间使用 %g 小时备用等待。" % (p["fallback"] / 3600)
+        )
         if p["outputs"]:
             txt.append("共享输出  " + "；".join(p["outputs"]))
         if p["parallel"] > 1:
@@ -856,6 +856,11 @@ class Window(G.Window):
                     + "    PID "
                     + str(E.live_pid(sid, t) or "待核验")
                 )
+            next_check = t.get("next_at") if t.get("pending") else None
+            wait = "—"
+            if next_check:
+                seconds = max(0, math.ceil(next_check - time.time()))
+                wait = str(dt.timedelta(seconds=seconds))
             txt.extend(
                 [
                     "",
@@ -894,17 +899,32 @@ class Window(G.Window):
                         if t.get("pending") and t.get("retry_since")
                         else None
                     ),
-                    "预计首次  "
+                    "首次额度中断  "
+                    + fmt(t.get("first_limited_at") or t.get("exhausted")),
+                    "上次额度恢复  "
+                    + fmt(t.get("last_reset"))
+                    + "    最新识别  "
+                    + fmt(t.get("reported_reset") or t.get("reset"))
+                    + "    "
+                    + t["reset_source"],
+                    "最近实际调用  "
+                    + fmt(t.get("last_start"))
+                    + "    再次额度拒绝  "
+                    + str(t.get("quota_denials", 0))
+                    + " 次"
+                    + "    最近拒绝  "
+                    + fmt(t.get("last_denied_at")),
+                    "首次检查  "
                     + fmt(t["first_due"])
-                    + "     下一次  "
-                    + fmt(t.get("next_at"))
-                    + "     "
-                    + t["basis"],
-                    "额度刷新  " + fmt(t.get("reset")) + "    " + t["reset_source"],
-                    "实际检查  "
-                    + fmt(t.get("checked"))
-                    + "     最近调用  "
-                    + fmt(t.get("last_start")),
+                    + "    "
+                    + t["basis"]
+                    + "    实际检查  "
+                    + fmt(t.get("checked")),
+                    "等待原因  " + (t["result"] if next_check else "—"),
+                    "下次计划调用（先复查）  "
+                    + fmt(next_check)
+                    + "    剩余等待  "
+                    + wait,
                     t["cwd"]
                     + "    "
                     + (
@@ -1350,6 +1370,8 @@ class Window(G.Window):
             if key != getattr(self, "stamp", None):
                 self.reload_plans()
                 self.stamp = key
+            elif any(t.get("pending") for t in self.targets_selected().values()):
+                self.pick(self.table.get_selection())
         except (OSError, ValueError):
             # A concurrent update can replace the file. Try on the next tick.
             pass

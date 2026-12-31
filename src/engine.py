@@ -203,7 +203,7 @@ def disarm(p):
 
 def forecast(t, kind, wait, manual, buffer, fallback, now):
     reset = t.get("reset")
-    valid = bool(reset and now < reset <= now + 8 * 86400)
+    valid = bool(reset and now < reset <= now + S.MAX_RESET)
     relative = 0
     if kind == "manual":
         if manual <= now:
@@ -300,6 +300,8 @@ def rebase(p, now):
                 t, p["kind"], p["wait"], p["manual"], p["buffer"], p["fallback"], now
             )
         )
+        if t["basis"] == "备用等待":
+            t["result"] = f"等待首次检查 · 未识别恢复时间，备用等待 {p['fallback']} 秒"
         t.update(boot=BOOT, not_before=stamp + t["interval"] if t["interval"] else 0)
     p["due"] = p["first_due"] = min(t["next_at"] for t in p["targets"].values())
 
@@ -312,27 +314,48 @@ def remaining(t):
     )
 
 
-def recovery(s, p, now, last_reset=None):
-    """Deadline starts at the *new* terminal error, never at spawn or batch completion."""
+QUOTA_DELAYS = (60, 120, 300, 600, 900, 900, 900, 900)
+BOUNDARY_GRACE = 15 * 60
+
+
+def quota_wait(s, p, now, last_reset=None, retries=0):
+    """Return deadline, reason and boundary retries scheduled for this episode."""
     reset = s.get("reset")
     start = s.get("limited_at")
     if not start or start > now + 30:
-        return 0, "额度耗尽时间无法核实"
-    if (
-        reset
-        and start < reset <= start + 8 * 86400
-        and reset > now
-        and reset != last_reset
-    ):
-        return math.ceil(reset + p["buffer"]), "额度刷新后延迟"
+        return 0, "额度耗尽时间无法核实", 0
+    if reset and start < reset <= start + S.MAX_RESET and reset + p["buffer"] > now:
+        if s.get("weekly"):
+            why = "周额度限制"
+        elif reset == last_reset:
+            why = "额度刷新等待 · 原恢复时间仍有效"
+        else:
+            why = "新的额度周期等待"
+        return math.ceil(reset + p["buffer"]), why, 0
     if s.get("weekly"):
-        return 0, "周额度耗尽且无有效恢复时间，停止自动尝试"
+        return 0, "周额度限制 · 恢复时间未知，停止自动尝试", 0
+
+    # Compare with the time of denial, not a potentially delayed worker restart.
+    near = any(
+        ts and start - BOUNDARY_GRACE <= ts <= max(start, now)
+        for ts in (reset, s.get("reported_reset"), last_reset)
+    )
+    if near or retries:
+        if retries >= len(QUOTA_DELAYS):
+            return 0, "短间隔重试已达上限，复核后仍无新窗口，请检查账户额度", retries
+        delay = QUOTA_DELAYS[retries]
+        why = f"短间隔退避重试 · 第 {retries+1}/{len(QUOTA_DELAYS)} 次，等待 {delay} 秒"
+        return math.ceil(max(now, start) + delay), why, retries + 1
     target = start + p["fallback"]
     if target <= now:
-        return 0, "备用时间已过，停止自动尝试"
+        return 0, "备用时间已过，停止自动尝试", 0
     if (reset or s.get("stale")) and target - now < 60:
-        return 0, "刷新时间无效且备用时间过短，防止高频重试"
-    return math.ceil(target), "本轮耗尽后备用等待"
+        return 0, "刷新时间无效且备用时间过短，防止高频重试", 0
+    return math.ceil(target), f"未识别恢复时间 · 备用等待 {p['fallback']} 秒", 0
+
+
+def recovery(s, p, now, last_reset=None):
+    return quota_wait(s, p, now, last_reset)[:2]
 
 
 def detail(p, sid, kind, **extra):
@@ -346,6 +369,17 @@ def detail(p, sid, kind, **extra):
         called=t.get("last_start"),
         reset=t.get("reset"),
         source=t.get("reset_source"),
+        last_reset=t.get("last_reset"),
+        reported_reset=t.get("reported_reset"),
+        quota_denials=t.get("quota_denials", 0),
+        quota_retries=t.get("quota_retries", 0),
+        first_limited_at=t.get("first_limited_at"),
+        weekly=t.get("weekly", False),
+        last_denied_at=t.get("last_denied_at"),
+        wait_reason=t.get("result") if t.get("next_at") else None,
+        remaining_seconds=(
+            max(0, math.ceil(t["next_at"] - time.time())) if t.get("next_at") else None
+        ),
         count=t["count"],
         next_at=t.get("next_at"),
         result=t["result"],
@@ -623,7 +657,12 @@ def capture(p):
         )
         t["initial_writer"] = process_id(holder(S.writer_path(sid)))
         if s["state"] == "quota":
-            t["expected_turn"] = s["turn"]
+            t.update(
+                expected_turn=s["turn"],
+                first_limited_at=s["limited_at"],
+                reported_reset=s.get("reported_reset") or s.get("reset"),
+                weekly=s.get("weekly", False),
+            )
 
 
 def takeover(t, s):
@@ -677,7 +716,13 @@ def handover(key, sid, s, generation):
                     result="人工接管 · 等待新轮次结果",
                 )
             elif s["state"] == "quota":
-                when, why = recovery(s, p, time.time(), t.get("reset"))
+                when, why, retries = quota_wait(s, p, time.time(), t.get("reset"))
+                t.update(
+                    quota_retries=retries,
+                    last_reset=t.get("reset"),
+                    reported_reset=s.get("reported_reset"),
+                    weekly=s.get("weekly", False),
+                )
                 if when:
                     t.update(
                         expected_turn=s["turn"],
@@ -686,7 +731,7 @@ def handover(key, sid, s, generation):
                         reset_source=s["reset_source"],
                         next_at=when,
                         pending=True,
-                        result="等待额度恢复 · 人工接管后的新中断",
+                        result="等待额度恢复 · 人工接管后的新中断 · " + why,
                     )
                     t.pop("following_manual", None)
         save(p)
@@ -1501,12 +1546,13 @@ def outcome(key, sid, result, next_at=0, generation=None, **values):
             result = "已取消 · " + result
         t.pop("inflight", None)
         t.pop("orphan", None)
+        previous_count = t["count"]
         t.update(values)
         t.update(
             result=result, next_at=next_at or None, pending=bool(next_at), not_before=0
         )
         save(p)
-        detail(p, sid, "任务结果", reason=result)
+        detail(p, sid, "任务结果", reason=result, effective=t["count"] > previous_count)
 
 
 def finish_limit(key, sid, end, rc, decision=False, worked=False):
@@ -1514,19 +1560,30 @@ def finish_limit(key, sid, end, rc, decision=False, worked=False):
         p = load(key)
         t = p["targets"][sid]
         now = time.time()
-        deadline, why = recovery(end, p, now, t.get("reset"))
+        previous = t.get("reset") or t.get("reported_reset") or t.get("last_reset")
+        deadline, why, retries = quota_wait(
+            end, p, now, previous, t.get("quota_retries", 0)
+        )
         scope = end.get("scope", "codex")
-        # Suppress queued calls even when the triggering target is single-shot.
-        until = deadline or (
-            math.ceil(now + max(60, p["fallback"]))
-            if not end.get("weekly")
-            else math.ceil(now + 604800)
+        # Share the calculated delay even if this target must stop. A capped
+        # boundary episode must never manufacture a fallback-length barrier.
+        until = deadline or math.ceil(
+            now + (604800 if end.get("weekly") else QUOTA_DELAYS[-1] if retries else 60)
         )
         blocks = p.setdefault("blocks", {})
         blocks[scope] = max(blocks.get(scope, 0), until)
+        shared = max(blocks[scope], barrier(scope))
+        if deadline and shared > deadline:
+            deadline, why = shared, "等待共享额度 · " + why
         t.update(
+            last_reset=previous,
+            reported_reset=end.get("reported_reset") or end["reset"],
             reset=end["reset"],
             reset_source=end["reset_source"],
+            weekly=end.get("weekly", False),
+            quota_denials=t.get("quota_denials", 0) + 1,
+            quota_retries=retries,
+            last_denied_at=end["limited_at"],
             scope=scope,
             exhausted=end["limited_at"],
             exit_code=rc,
@@ -1547,13 +1604,21 @@ def finish_limit(key, sid, end, rc, decision=False, worked=False):
             deadline, why = 0, "本轮已请求停止"
         if decision:
             deadline, why = 0, "检测到用户决策请求，停止自动重试"
-        if not end["reset"] and p["fallback"] < 60 and t["starts"] >= 3 and deadline:
+        if (
+            not retries
+            and not end["reset"]
+            and p["fallback"] < 60
+            and t["starts"] >= 3
+            and deadline
+        ):
             deadline, why = 0, "多次耗尽且未知刷新时间，防止高频重试"
         clear_queue(t)
         t.update(
             pending=bool(deadline),
             next_at=deadline or None,
-            result=("等待额度恢复 · " if deadline else "") + "再次额度耗尽 · " + why,
+            result=("等待额度恢复 · " if deadline else "")
+            + ("额度刷新后再次拒绝 · " if retries else "再次额度耗尽 · ")
+            + why,
         )
         save(p)
         detail(
@@ -1561,6 +1626,9 @@ def finish_limit(key, sid, end, rc, decision=False, worked=False):
             sid,
             "再次额度耗尽",
             exhausted=end["limited_at"],
+            worked=worked,
+            effective=worked,
+            shared_until=shared,
             reason=why,
             exit_code=rc,
         )
@@ -1778,7 +1846,7 @@ def display_state(p):
             r = "已取消"
         if r in ("状态无法确认", "执行结果待核验"):
             r = "执行结果待核验"
-        elif r in ("其他异常", "再次额度耗尽"):
+        elif r in ("其他异常", "再次额度耗尽", "额度刷新后再次拒绝"):
             r = "续跑失败"
         elif r == "本轮正常结束":
             r = "续跑成功"
@@ -1834,36 +1902,70 @@ def process_id(pid):
     return None
 
 
-def work_events(path, offset):
-    # Quota-only turns can contain setup, the echoed request and quota metadata.
+def work_events(path, offset, turn=None):
+    """Look for actual output or tool activity, never just setup or a prompt."""
     with open(path, "rb") as f:
         f.seek(offset)
         for line in f:
             rec = json.loads(line)
             e = rec["payload"]
             kind = e.get("type")
+            if turn and e.get("turn_id") not in (None, turn):
+                continue
             if rec["type"] == "response_item":
-                if kind == "message" and e.get("role") in (
-                    "user",
-                    "developer",
-                    "system",
-                ):
-                    continue
-                if kind != "additional_tools":
+                if kind == "message":
+                    if e.get("role") == "assistant" and any(
+                        part.get("text", "").strip() for part in e.get("content", [])
+                    ):
+                        return True
+                elif kind == "reasoning":
+                    if (
+                        e.get("summary")
+                        or e.get("content")
+                        or e.get("encrypted_content")
+                    ):
+                        return True
+                elif kind and (kind.endswith("_call") or kind.endswith("_call_output")):
                     return True
             if rec["type"] == "event_msg":
                 if kind in ("item_completed", "item_started"):
-                    if (e.get("item") or {}).get("type") != "UserMessage":
+                    item = e.get("item") or {}
+                    if item.get("type") in (
+                        "CommandExecution",
+                        "McpToolCall",
+                        "DynamicToolCall",
+                        "FileChange",
+                        "WebSearch",
+                        "ImageGeneration",
+                        "ImageView",
+                        "CollabAgentToolCall",
+                    ):
                         return True
-                elif kind not in (
-                    "token_count",
-                    "task_started",
-                    "task_complete",
-                    "turn_failed",
-                    "task_failed",
-                    "user_message",
-                    "thread_settings_applied",
-                    "error",
+                    if (
+                        kind == "item_completed"
+                        and item.get("type") in ("AgentMessage", "Reasoning", "Plan")
+                        and any(
+                            item.get(k)
+                            for k in ("text", "content", "summary", "raw_content")
+                        )
+                    ):
+                        return True
+                elif kind in (
+                    "agent_message",
+                    "agent_reasoning",
+                    "agent_reasoning_raw_content",
+                ):
+                    if e.get("message") or e.get("text"):
+                        return True
+                elif kind and kind.startswith(
+                    (
+                        "exec_command_",
+                        "patch_apply_",
+                        "mcp_tool_call_",
+                        "web_search_",
+                        "dynamic_tool_call_",
+                        "collab_",
+                    )
                 ):
                     return True
     return False
@@ -1949,7 +2051,9 @@ def reconcile(key, sid, decision=False):
         return stopped(key, sid, owned, rc, end)
     if end["state"] == "quota":
         decision = decision or decision_events(t["path"], offset)[1]
-        return finish_limit(key, sid, end, rc, decision, work_events(t["path"], offset))
+        return finish_limit(
+            key, sid, end, rc, decision, work_events(t["path"], offset, owned)
+        )
     if end["state"] == "completed":
         if rc not in (0, None):
             return outcome(
@@ -1976,7 +2080,7 @@ def reconcile(key, sid, decision=False):
         key,
         sid,
         reason,
-        count=target["count"] + int(work_events(t["path"], offset)),
+        count=target["count"] + int(work_events(t["path"], offset, owned)),
         exit_code=rc,
     )
 
@@ -2032,7 +2136,7 @@ def launch(key, sid, prior, ctx):
                 clear_queue(target)
                 target.update(
                     next_at=max(target["next_at"], floor),
-                    result="等待额度恢复 · 共享额度或时间保护",
+                    result="等待额度恢复 · 等待共享额度或时间保护",
                 )
                 save(p)
                 detail(p, sid, "延迟调用")
@@ -2279,15 +2383,18 @@ def inspect_target(key, sid):
         # Fixed/manual modes perform the check at exactly the selected time.
         # A still exhausted account blocks the request, not the check.
         buf = p["buffer"] if p["kind"] == "auto" or tg.get("starts") else 0
-        floor = max(
-            barrier(s["scope"]), math.ceil(s["reset"] + buf) if s["reset"] else 0
-        )
+        individual = math.ceil(s["reset"] + buf) if s["reset"] else 0
         with locked("registry"):
             p = load(key)
             tg = p["targets"][sid]
             if not eligible(tg, {"generation": generation}):
                 return
+            shared = barrier(s["scope"])
+            floor = max(shared, individual)
+            tg.setdefault("first_limited_at", s["limited_at"])
             tg.update(
+                reported_reset=s.get("reported_reset") or s["reset"],
+                weekly=s.get("weekly", False),
                 expected_turn=s["turn"],
                 reset=s["reset"],
                 reset_source=s["reset_source"],
@@ -2298,7 +2405,12 @@ def inspect_target(key, sid):
                 clear_queue(tg)
                 tg.update(
                     next_at=floor,
-                    result="等待额度恢复 · 共享额度或最新日志",
+                    result="等待额度恢复 · "
+                    + (
+                        "等待共享额度"
+                        if shared > individual
+                        else "周额度限制" if s.get("weekly") else "额度刷新等待"
+                    ),
                     not_before=0,
                 )
             else:

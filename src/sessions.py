@@ -46,6 +46,11 @@ def local_epoch(d):
     return t
 
 
+# A time-only error can repeat the same clock reading throughout boundary retries.
+RECENT_RESET = 2 * 3600
+MAX_RESET = 366 * 86400
+
+
 def message_reset(msg, stamp):
     m = re.search(r"try again (?:at|on)\s+(.+)$", msg, re.I)
     if not m:
@@ -60,14 +65,19 @@ def message_reset(msg, stamp):
                 d = dt.datetime.strptime(phrase, day + clock)
                 if not day:
                     d = dt.datetime.combine(anchor.date(), d.time())
-                    if d < anchor.replace(second=0, microsecond=0):
+                    # Preserve a just-passed deadline, including across midnight.
+                    if (d - anchor).total_seconds() >= 86400 - RECENT_RESET:
+                        d -= dt.timedelta(days=1)
+                    elif anchor - d > dt.timedelta(seconds=RECENT_RESET):
                         d += dt.timedelta(days=1)
                 elif "%Y" not in day:
                     d = d.replace(year=anchor.year)
-                    if d < anchor.replace(second=0, microsecond=0):
+                    if anchor - d > dt.timedelta(seconds=RECENT_RESET):
+                        if anchor.month != 12 or d.month != 1:
+                            continue
                         d = d.replace(year=d.year + 1)
                 epoch = local_epoch(d)
-                if epoch + 60 > stamp:
+                if epoch + RECENT_RESET >= stamp:
                     return epoch
             except ValueError:
                 pass
@@ -83,6 +93,7 @@ def quota_info(error, stamp, limits):
     text = message_reset(msg, stamp)
     weekly = bool(re.search("weekly|week.limit|周额度", msg, re.I))
     matches = []
+    recent = []
     stale = False
 
     def take(raw, src):
@@ -97,28 +108,38 @@ def quota_info(error, stamp, limits):
                 ts = value.timestamp()
             else:
                 ts = float(raw)
-            if not math.isfinite(ts) or not stamp < ts <= stamp + 8 * 86400:
+            if stamp - RECENT_RESET <= ts <= stamp:
+                recent.append((ts, src))
+            if not math.isfinite(ts) or not stamp < ts <= stamp + MAX_RESET:
                 raise ValueError()
             matches.append((ts, src))
         except (TypeError, ValueError, OverflowError):
             stale = True
 
     take(err.get("resets_at", err.get("reset_at")), "额度错误时间戳")
+    explicit = bool(matches)
     for name, win in limits.items():
         exhausted = win.get("used_percent", 0) >= 100
         ts = win.get("resets_at")
         week = win.get("window_minutes") == 10080
         if exhausted or (text and isinstance(ts, (int, float)) and abs(text - ts) < 60):
             take(ts, "周额度窗口" if week else "额度窗口 " + name)
-            weekly |= (
-                week
-                and exhausted
-                and bool(ts and isinstance(ts, (int, float)) and ts > stamp)
-            )
-    if text and not any(abs(x - text) < 60 for x, _ in matches):
+            weekly |= week and exhausted
+    if text and not explicit and not any(abs(x - text) < 60 for x, _ in matches):
         take(text, "额度错误文字（本机时区）")
-    ts, source = max(matches, default=(None, "已过期或异常" if stale else "未识别"))
-    return dict(reset=ts, source=source, weekly=weekly, stale=stale and not ts)
+    if weekly and not explicit and not (text and text > stamp):
+        # A short primary window cannot stand in for an unknown weekly deadline.
+        matches = [m for m in matches if m[1] == "周额度窗口"]
+    past, origin = max(recent, default=(None, ""))
+    reason = origin + "（已到期）" if past else "已过期或异常" if stale else "未识别"
+    ts, source = max(matches, default=(None, reason))
+    return dict(
+        reset=ts,
+        reported_reset=ts or past,
+        source=source,
+        weekly=weekly,
+        stale=stale and not ts,
+    )
 
 
 def reset(error, stamp, limits):
@@ -320,6 +341,12 @@ def scan(path, sid, version):
                         if rates.get(label):
                             windows[label] = rates[label]
             elif k == "task_started":
+                windows = {
+                    k: w
+                    for k, w in windows.items()
+                    if isinstance(w.get("resets_at"), (int, float))
+                    and w["resets_at"] > updated
+                }
                 decision = None
                 turn = p.get("turn_id")
                 ctx = when = limited_at = error = None
@@ -468,7 +495,7 @@ async def rpc(method, params):
             1,
             "initialize",
             {
-                "clientInfo": {"name": "resume_manager", "version": "2.0.0"},
+                "clientInfo": {"name": "resume_manager", "version": "2.0.1"},
                 "capabilities": {"experimentalApi": True},
             },
         )

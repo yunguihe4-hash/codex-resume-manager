@@ -16,7 +16,7 @@ def main():
         prog="codex-resume",
         description="Schedule local Codex sessions. No command opens the GUI.",
     )
-    parser.add_argument("--version", action="version", version="%(prog)s 2.0.0")
+    parser.add_argument("--version", action="version", version="%(prog)s 2.0.1")
     subs = parser.add_subparsers(dest="action")
     for name in ("gui", "sessions", "plans"):
         subs.add_parser(name)

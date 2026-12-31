@@ -147,7 +147,7 @@ def add(name, project, state, finish=1, delay=0.15, steps=(), scope=None):
 
 
 a = add(
-    "模拟循环", "alpha", "quota", steps=[] if "--gui" in sys.argv else [5, "unknown", 5]
+    "模拟循环", "alpha", "quota", steps=[] if "--gui" in sys.argv else ["unknown", 5, 5]
 )
 b = add("已结束", "alpha", "completed")
 c = add("长任务", "beta", "quota", delay=31)
@@ -270,21 +270,23 @@ except ValueError:
 else:
     raise AssertionError()
 S.TZ = prior
-for bad in [now - 60, now, now + 9000000, "bogus", float("nan")]:
+for bad in [now - 60, now, now + 400 * 86400, "bogus", float("nan")]:
     info = S.quota_info({"resets_at": bad}, now, {})
     info["limited_at"] = now
     ok(
         not info["reset"]
-        and E.recovery(info, plan([a]), now)[0] == now + 18000
-        and E.recovery(info, plan([a], fallback=4), now)[0] == 0,
+        and E.recovery(info, plan([a]), now)[0]
+        == now + (60 if bad in (now, now - 60) else 18000)
+        and E.recovery(info, plan([a], fallback=4), now)[0]
+        == (now + 60 if bad in (now, now - 60) else 0),
         "15 过期或异常保护 " + str(bad),
     )
 ok(
     E.recovery(
         {"limited_at": now, "reset": now + 5}, plan([a], fallback=900), now, now + 5
     )[0]
-    == now + 900,
-    "15 同一刷新时间不循环",
+    == now + 5 + 300,
+    "15 同一未来刷新时间保留延迟",
 )
 ok(
     E.recovery({"limited_at": now, "weekly": True}, plan([a]), now)[0] == 0,
@@ -393,11 +395,11 @@ try:
     import math
 
     ok(
-        all(x["next_at"] == math.ceil(x["reset"] + 2) for x in [limits[0], limits[2]]),
+        all(x["next_at"] == math.ceil(x["reset"] + 2) for x in [limits[1], limits[2]]),
         "09 新额度刷新时间优先",
     )
     ok(
-        limits[1]["next_at"] == math.ceil(limits[1]["exhausted"] + 6),
+        limits[0]["next_at"] == math.ceil(limits[0]["exhausted"] + 6),
         "10 从本轮中断起算备用等待",
     )
     ok(

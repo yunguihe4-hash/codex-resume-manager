@@ -68,7 +68,7 @@ def record(kind, at, **payload):
     )
 
 
-def add(name, state="quota", project=None, delay=0, demo=False):
+def add(name, state="quota", project=None, delay=0, demo=False, at=None, scope=None):
     i = db.execute("select count(*) from threads").fetchone()[0] + 1
     sid = str(uuid.UUID(int=i))
     path = S.HOME / "sessions" / ("rollout-" + sid + ".jsonl")
@@ -77,7 +77,7 @@ def add(name, state="quota", project=None, delay=0, demo=False):
     )
     if work.is_relative_to(home):
         work.mkdir(exist_ok=True, parents=True)
-    stamp = int(time.time()) - i * 600
+    stamp = at if at is not None else int(time.time()) - i * 600
     policy = dict(type="read-only")
     db.execute(
         "insert into threads values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -132,12 +132,12 @@ def add(name, state="quota", project=None, delay=0, demo=False):
         text += record("event_msg", stamp, type="turn_aborted", turn_id=tid)
     if state in ("completed", "quota", "error"):
         err = (
-            dict(code="usage_limit_exceeded", limit_id=sid)
+            dict(code="usage_limit_exceeded", limit_id=scope or sid)
             if state == "quota"
             else (dict(code="rate_limit_exceeded") if state == "error" else None)
         )
         if delay:
-            err["resets_at"] = int(time.time()) + delay
+            err["resets_at"] = (at if at is not None else int(time.time())) + delay
         text += record("event_msg", stamp, type="task_complete", turn_id=tid, error=err)
     if state == "unknown":
         text += "{"

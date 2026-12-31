@@ -23,6 +23,13 @@ path = home / "sessions" / ("rollout-" + sid + ".jsonl")
 prompt = sys.stdin.read()
 assert prompt.startswith("[codex-resume ")
 tid = str(uuid.uuid4())
+reply = home / (sid + ".reply")
+fixture = json.loads(reply.read_text()) if reply.exists() else {}
+stamp = (
+    dt.datetime.fromtimestamp(fixture["at"], dt.timezone.utc)
+    if fixture
+    else dt.datetime.now(dt.timezone.utc)
+)
 
 
 def emit(kind, **args):
@@ -31,7 +38,7 @@ def emit(kind, **args):
             json.dumps(
                 dict(
                     type="event_msg",
-                    timestamp=dt.datetime.now(dt.timezone.utc).isoformat(),
+                    timestamp=stamp.isoformat(),
                     payload=dict(type=kind, turn_id=tid, **args),
                 )
             ),
@@ -50,7 +57,15 @@ with path.open("a") as f:
     print(json.dumps(context), file=f)
 emit("user_message", message=prompt)
 flag = home / (sid + ".again")
-error = None
+error = fixture.get("error")
+if fixture:
+    emit("model_initialized")
+    emit("item_completed", item=dict(type="UserMessage", text=prompt))
+    emit("token_count", info=None)
+    if fixture.get("work"):
+        emit("item_completed", item=dict(type="CommandExecution"))
+    elif not error:
+        emit("agent_message", message="done")
 if flag.exists():
     flag.unlink()
     error = dict(

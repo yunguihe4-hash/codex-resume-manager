@@ -6,8 +6,8 @@ For a release archive, download the .tar.gz and SHA256SUMS into the same directo
 
 ```sh
 sha256sum -c SHA256SUMS
-tar xzf codex-resume-manager-2.0.0.tar.gz
-cd codex-resume-manager-2.0.0
+tar xzf codex-resume-manager-2.0.1.tar.gz
+cd codex-resume-manager-2.0.1
 bash install.sh
 ```
 

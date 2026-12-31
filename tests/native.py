@@ -63,11 +63,15 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(15)
             return
         if last == "LOCAL_ONLY_TEST" or (
-            "--again" in sys.argv
+            ("--again" in sys.argv or "--boundary" in sys.argv)
             and last.startswith("[codex-resume ")
-            and len(resumes) == 1
+            and len(resumes) <= (3 if "--boundary" in sys.argv else 1)
         ):
-            boundary = reset if last == "LOCAL_ONLY_TEST" else reset + 600
+            boundary = (
+                reset
+                if last == "LOCAL_ONLY_TEST" or "--boundary" in sys.argv
+                else reset + 600
+            )
             msg = json.dumps(
                 {
                     "error": {
@@ -330,6 +334,23 @@ try:
         sp.run(mux + ["has-session", "-t", "sim"], check=True, env=env)
         print("PASS stopped only manager turn")
         sys.exit(0)
+    if "--boundary" in sys.argv:
+        for n, delay in enumerate((60, 120, 300), 1):
+            E.worker(key)
+            rejected = E.load(key)["targets"][sid]
+            assert (
+                rejected["pending"]
+                and rejected["count"] == 0
+                and rejected["starts"] == n
+            )
+            assert rejected["next_at"] == clock[0] + delay, (
+                rejected["result"],
+                rejected["next_at"],
+                clock[0],
+            )
+            assert E.barrier("codex") == rejected["next_at"]
+            assert S.lock_owner(S.writer_path(sid)) == server
+            clock[0] = rejected["next_at"]
     if "--again" in sys.argv:
         E.worker(key)
         rejected = E.load(key)["targets"][sid]
@@ -354,7 +375,7 @@ try:
     if manual:
         assert not resumes and not saved["starts"] and "手动" in saved["result"]
     else:
-        expected = 2 if "--again" in sys.argv else 1
+        expected = 4 if "--boundary" in sys.argv else 2 if "--again" in sys.argv else 1
         assert (
             resumes == [True] * expected
             and saved["starts"] == expected
