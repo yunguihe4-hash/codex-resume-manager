@@ -18,6 +18,7 @@ MARK = "X-Codex-Resume-Manager=true"
 STATE = HOME / ".local/state/codex-resume-manager"
 FILES = (
     "src/cli.py",
+    "src/watch.py",
     "src/runtime.py",
     "src/engine.py",
     "src/sessions.py",
@@ -184,7 +185,8 @@ exec {shlex.quote(str(python))} -s -B {shlex.quote(str(APP / "src/cli.py"))} "$@
     arg = arg.replace("\\", "\\\\")
     entry = f"""[Desktop Entry]
 Type=Application
-Name=Codex Resume Manager
+Name=Codex 续跑管理器
+Name[en]=Codex Resume Manager
 Name[zh_CN]=Codex 续跑管理器
 Exec="{arg}" gui
 Icon={APP}/assets/icon.svg

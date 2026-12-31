@@ -110,13 +110,16 @@ class Tests(unittest.TestCase):
         sid = add("single")
         (S.HOME / (sid + ".again")).touch()
         done = add("complete", "completed")
-        key = E.create(E.proposal(rows(sid, done), wait=1, parallel=2))
+        key = E.create(E.proposal(rows(sid, done), wait=1, parallel=2, buffer=0))
+        first = due(key)["targets"][sid]
+        self.assertTrue(first["pending"])
+        self.assertEqual((first["count"], first["starts"]), (0, 1))
         p = due(key)
-        self.assertEqual(p["status"], "已结束")
+        self.assertEqual(p["status"], "续跑成功")
         self.assertEqual(p["targets"][sid]["count"], 1)
         self.assertEqual(p["targets"][done]["count"], 0)
         E.worker(key)
-        self.assertEqual((S.HOME / "attempts").read_text().splitlines().count(sid), 1)
+        self.assertEqual((S.HOME / "attempts").read_text().splitlines().count(sid), 2)
 
     def test_loop(self):
         sid = add("loop")
@@ -125,8 +128,9 @@ class Tests(unittest.TestCase):
         t = due(key)["targets"][sid]
         self.assertEqual(t["next_at"], math.ceil(t["reset"] + 1))
         p = due(key)
-        self.assertEqual(p["targets"][sid]["count"], 2)
-        self.assertEqual(p["status"], "已结束")
+        self.assertEqual(p["targets"][sid]["count"], 1)
+        self.assertEqual(p["targets"][sid]["starts"], 2)
+        self.assertEqual(p["status"], "续跑成功")
 
     def test_permissions(self):
         row = rows(add("permissions"))[0]
@@ -156,12 +160,22 @@ class Tests(unittest.TestCase):
             cwd=row["cwd"],
             path=row["path"],
             status={"type": "active"},
+            modelProvider="openai",
             model=row["model"],
             reasoningEffort="high",
         )
         with (
-            patch.object(type(S.SOCK), "is_socket", return_value=True),
-            patch.object(S, "request", return_value={"thread": thread}),
+            patch.object(S, "check_writer", side_effect=BlockingIOError()),
+            patch.object(S, "binding", return_value=[1]),
+            patch.object(
+                S,
+                "request",
+                side_effect=lambda method, **kw: (
+                    {"thread": thread}
+                    if method == "thread/read"
+                    else {"data": [dict(id=snap["turn"], status="failed")]}
+                ),
+            ),
         ):
             with self.assertRaises(ValueError):
                 S.transport(row, snap)
@@ -172,6 +186,78 @@ class Tests(unittest.TestCase):
             thread["model"] = "unexpected"
             with self.assertRaises(ValueError):
                 S.transport(row, snap)
+
+    def test_server_identity_and_last_turn(self):
+        row = rows(add("mismatch"))[0]
+        snap = S.snapshot(row)
+        d = dict(
+            id=row["id"],
+            cwd=row["cwd"],
+            path=row["path"],
+            status={"type": "idle"},
+            modelProvider="openai",
+            model=row["model"],
+            reasoningEffort="high",
+        )
+        for invalid in (
+            {"cwd": "/changed"},
+            {"id": "other"},
+            {"modelProvider": "other"},
+            {"status": {"type": "notLoaded"}},
+            {},
+        ):
+            with (
+                patch.object(S, "check_writer", side_effect=BlockingIOError()),
+                patch.object(S, "binding", return_value=[1]),
+                patch.object(
+                    S,
+                    "request",
+                    side_effect=[
+                        {"thread": dict(d, **invalid)},
+                        {"data": [dict(id="different", status="failed")]},
+                    ],
+                ),
+            ):
+                with self.assertRaises(ValueError):
+                    S.transport(row, snap)
+        with (
+            patch.object(S, "check_writer", side_effect=BlockingIOError()),
+            patch.object(S, "binding", side_effect=[[1], [2]]),
+            patch.object(
+                S,
+                "request",
+                side_effect=[
+                    {"thread": d},
+                    {"data": [dict(id=snap["turn"], status="failed")]},
+                ],
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                S.transport(row, snap)
+        with (
+            patch.object(S, "check_writer", side_effect=BlockingIOError()),
+            patch.object(S, "binding", return_value=None),
+            patch.object(S, "request") as rpc,
+        ):
+            with self.assertRaises(BlockingIOError):
+                S.transport(row, snap)
+            rpc.assert_not_called()
+
+    def test_legacy_schedule(self):
+        sid = add("legacy")
+        p = E.proposal(rows(sid), wait=1)
+        for field in (
+            "checks",
+            "retries",
+            "attempts",
+            "starts",
+            "successes",
+            "baseline_turn",
+            "expected_turn",
+        ):
+            p["targets"][sid].pop(field, None)
+        E.save(p)
+        self.assertEqual(due(p["id"])["targets"][sid]["successes"], 1)
 
     def test_duplicate_turn(self):
         sid = add("claimed")

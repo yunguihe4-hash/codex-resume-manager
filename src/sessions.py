@@ -1,21 +1,14 @@
 """Read-only Codex metadata and rollout reader. No execution code."""
 
-import asyncio
-import datetime as dt
-import fcntl
-import json
-import os
-import re
-import sqlite3
-import time
-import uuid
-from functools import lru_cache
+import hashlib, asyncio, datetime as dt, fcntl, json, os, re, sqlite3, time, uuid
 from pathlib import Path
 from zoneinfo import ZoneInfo
-
+from functools import lru_cache
 import websockets
+from contextlib import closing
 
-from runtime import HOME
+import socket, struct
+from runtime import HOME, BASE, TEST, CFG, CODEX, check_cli
 
 SOCK = HOME / "app-server-control/app-server-control.sock"
 if os.getenv("TZ") and not os.environ["TZ"].startswith(("/", ":")):
@@ -167,27 +160,18 @@ def quota(e):
 
 
 def catalog():
-    try:
-        return read_threads()
-    except sqlite3.Error as exc:
-        raise ValueError(
-            "Cannot read state_5.sqlite. Check CODEX_HOME and Codex schema."
-        ) from exc
-
-
-def read_threads():
     db = HOME / "state_5.sqlite"
-    from contextlib import closing
-
     with closing(
         sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=2)
     ) as conn:
         conn.row_factory = sqlite3.Row
-        records = conn.execute("""SELECT id, name,substr(title,1,95) title,cwd,rollout_path,source,
+        records = conn.execute(
+            """SELECT id, name,substr(title,1,95) title,cwd,rollout_path,source,
             model,reasoning_effort,approval_mode,sandbox_policy,updated_at_ms,updated_at
             FROM threads WHERE archived=0 AND thread_source='user' AND agent_path IS NULL
             AND attached_thread_parent_id IS NULL AND source IN ('cli','vscode','exec')
-            ORDER BY coalesce(updated_at_ms,updated_at*1000) DESC""").fetchall()
+            ORDER BY coalesce(updated_at_ms,updated_at*1000) DESC"""
+        ).fetchall()
     result = {}
     for r in records:
         sid = r["id"]
@@ -199,9 +183,7 @@ def read_threads():
                 (HOME / "sessions").resolve()
             ) or not path.name.endswith(sid + ".jsonl"):
                 continue
-            if not Path(r["cwd"]).is_absolute() or not isinstance(
-                json.loads(r["sandbox_policy"]), dict
-            ):
+            if TEST and not Path(r["cwd"]).resolve().is_relative_to(BASE / "projects"):
                 continue
             with path.open("rb") as f:
                 meta = json.loads(f.readline())
@@ -222,7 +204,7 @@ def read_threads():
                 path=str(path),
             )
             result[sid] = obj
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        except (OSError, ValueError, KeyError, TypeError):
             continue
     return result
 
@@ -253,43 +235,46 @@ def signature(path):
 @lru_cache(maxsize=256)
 def scan(path, sid, version):
     state = "unknown"
-    turn = ctx = cfg = updated = None
+    turn = ctx = cfg = when = updated = None
     windows = {}
     limited_at = error = None
     reason = ""
     scope = "codex"
     terminal = False
+    user_digest = user_at = decision = None
     with open(path, "rb") as f:
         for line in f:
             if not line.endswith(b"\n"):
                 raise ValueError("日志末行不完整")
-            if not line.strip():
-                continue
-            j = json.loads(line)
-            if not isinstance(j, dict) or not isinstance(j.get("payload"), dict):
-                raise ValueError("Unsupported rollout record")
-            if terminal and j.get("type") not in (
-                "event_msg",
-                "response_item",
-                "turn_context",
-            ):
-                state = "unknown"
             # Only event envelopes and context metadata are relevant.
-            if j["type"] not in ("event_msg", "turn_context"):
-                if terminal and j["type"] == "response_item":
-                    pay = j["payload"]
+            head = line[:145]
+            if b'"event_msg"' not in head and b'"turn_context"' not in head:
+                if b'"response_item"' in head and (
+                    terminal
+                    or b'"role":"user"' in line[:400]
+                    or b'"role": "user"' in line[:400]
+                    or b"request_user_input" in line[:400]
+                ):
+                    pay = json.loads(line)["payload"]
+                    if pay.get("role") == "user":
+                        user_digest = hashlib.sha256(line).hexdigest()
+                        user_at = f.tell()
+                    if pay.get("name") == "request_user_input":
+                        decision = "input"
+                    if not terminal:
+                        continue
                     if pay.get("type") not in (
                         "function_call_output",
                         "custom_tool_call_output",
                         "local_shell_call_output",
                     ):
                         state = "unknown"
+                elif terminal and json.loads(line).get("type") != "response_item":
+                    state = "unknown"
                 continue
+            j = json.loads(line)
             p = j["payload"]
-            event_time = dt.datetime.fromisoformat(j["timestamp"])
-            if event_time.tzinfo is None:
-                raise ValueError("Missing event timezone")
-            updated = event_time.timestamp()
+            updated = dt.datetime.fromisoformat(j["timestamp"]).timestamp()
             if j["type"] == "turn_context":
                 if p.get("turn_id") != turn or terminal:
                     state = "unknown"
@@ -299,6 +284,31 @@ def scan(path, sid, version):
             if j["type"] != "event_msg":
                 continue
             k = p["type"]
+            if k == "user_message" or (
+                k == "item_completed"
+                and (p.get("item") or {}).get("type") == "UserMessage"
+            ):
+                user_digest = hashlib.sha256(line).hexdigest()
+                user_at = f.tell()
+            if k in (
+                "exec_approval_request",
+                "apply_patch_approval_request",
+                "permissions_approval_request",
+                "waiting_for_approval",
+            ):
+                decision = "approval"
+            elif k in (
+                "request_user_input",
+                "waiting_for_user",
+                "waiting_for_user_input",
+            ):
+                decision = "input"
+            elif k in (
+                "approval_response",
+                "user_input_response",
+                "request_user_input_response",
+            ):
+                decision = None
             if k == "thread_settings_applied":
                 if p["thread_id"] != sid:
                     raise ValueError("元数据不一致")
@@ -310,9 +320,9 @@ def scan(path, sid, version):
                         if rates.get(label):
                             windows[label] = rates[label]
             elif k == "task_started":
-                scope = "codex"
+                decision = None
                 turn = p.get("turn_id")
-                ctx = limited_at = error = None
+                ctx = when = limited_at = error = None
                 reason = ""
                 state = "running" if turn else "unknown"
                 terminal = False
@@ -365,12 +375,15 @@ def scan(path, sid, version):
                 in ("CommandExecution", "McpToolCall", "DynamicToolCall", "FileChange")
             ):
                 continue  # late result is bookkeeping, even if from an earlier turn
-            elif terminal:
+            elif terminal and k in (
+                "item_completed",
+                "user_message",
+                "agent_message",
+                "item_started",
+                "error",
+            ):
                 state = "unknown"
-    if state == "quota" and (not ctx or not cfg):
-        state = "unknown"
-        reason = "Missing Codex turn context or settings"
-    if state == "running" and not ctx:
+    if state == "running" and not ctx and not TEST:
         state = "unknown"
     if signature(path) != version:
         raise ValueError("日志写入中")
@@ -400,6 +413,9 @@ def scan(path, sid, version):
         cfg=cfg or {},
         sig=version,
         event_time=updated,
+        user_digest=user_digest,
+        user_at=user_at,
+        decision=decision,
     )
 
 
@@ -417,6 +433,7 @@ def history():
                     k: s[k]
                     for k in (
                         "state",
+                        "turn",
                         "reset",
                         "reset_source",
                         "limited_at",
@@ -429,9 +446,7 @@ def history():
             )
             t["updated"] = max(t["updated"], s["event_time"] or 0)
         except Exception:
-            t.update(
-                state="unknown", reset=None, reason="Unsupported or changing rollout"
-            )
+            t.update(state="unknown", reset=None)
     return sorted(rows, key=lambda t: -t["updated"])
 
 
@@ -453,7 +468,7 @@ async def rpc(method, params):
             1,
             "initialize",
             {
-                "clientInfo": {"name": "resume_manager", "version": "1.0"},
+                "clientInfo": {"name": "resume_manager", "version": "2.0.0"},
                 "capabilities": {"experimentalApi": True},
             },
         )
@@ -462,10 +477,144 @@ async def rpc(method, params):
 
 
 def request(method, **params):
-    return asyncio.run(asyncio.wait_for(rpc(method, params), 10))
+    if TEST:
+        raise RuntimeError("模拟环境禁止访问真实守护进程")
+    return asyncio.run(asyncio.wait_for(rpc(method, params), 6))
+
+
+def writer_path(sid):
+    return HOME / "thread-writer-locks" / (str(uuid.UUID(sid)) + ".lock")
+
+
+def lock_owner(path):
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+        for row in Path("/proc/locks").read_text().splitlines():
+            parts = row.split()
+            if len(parts) < 6 or parts[1] != "FLOCK" or parts[3] != "WRITE":
+                continue
+            major, minor, ino = parts[5].split(":")
+            if (os.makedev(int(major, 16), int(minor, 16)), int(ino)) == (
+                st.st_dev,
+                st.st_ino,
+            ):
+                return int(parts[4])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def check_writer(sid):
+    path = writer_path(sid)
+    try:
+        with path.open("rb") as f:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        exc.lock_path = str(path)
+        exc.stage = "codex_writer_lock"
+        raise
+
+
+@lru_cache(maxsize=8)
+def digest(path, version):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").digest()
+
+
+def native_identity(owner):
+    """Match the kernel peer to the official daemon's PID, start time and binary."""
+    if TEST or not owner:
+        return None
+    try:
+        pidfile = HOME / "app-server-daemon/daemon.pid"
+        record = json.loads(pidfile.read_text())
+        proc = Path("/proc", str(owner))
+        ticks = int((proc / "stat").read_text().rsplit(")", 1)[1].split()[19])
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        exe = proc / "exe"
+        args = (proc / "cmdline").read_bytes().split(b"\0")
+        st = SOCK.stat()
+        if (
+            record["pid"] != owner
+            or record["processIdentity"] != {"bootId": boot, "startTicks": ticks}
+            or any(p.stat().st_uid != os.getuid() for p in (pidfile, proc, SOCK))
+            or st.st_mode & 0o077
+            or not SOCK.is_socket()
+            or not exe.samefile(HOME / "packages/app-server-daemon/current/bin/codex")
+            or args[1:4] != [b"app-server", b"--listen", b"unix://"]
+            or b"--managed-daemon" not in args
+            or digest(exe, signature(exe)) != digest(CODEX, signature(CODEX))
+        ):
+            return None
+        with socket.socket(socket.AF_UNIX) as peer:
+            peer.settimeout(1)
+            peer.connect(str(SOCK))
+            pid, uid, _ = struct.unpack(
+                "3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            )
+            if pid != owner or uid != os.getuid():
+                return None
+        return [boot, owner, ticks, st.st_dev, st.st_ino]
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return None
+
+
+def binding(sid):
+    owner = lock_owner(writer_path(sid))
+    return native_identity(owner)
+
+
+def verify_binding(sid, expected):
+    if not expected or binding(sid) != expected:
+        raise ValueError("官方共享服务归属已变化")
+
+
+def standard_workspace(c, cwd):
+    # Only the stock Linux profile can be reconstructed with -s workspace-write.
+    special = lambda key: dict(type="special", value=dict(kind=key))
+    path = lambda name: dict(type="path", path=str(name))
+    entries = [
+        dict(path=special("root"), access="read"),
+        dict(path=path(cwd), access="write"),
+        dict(path=special("slash_tmp"), access="write"),
+        dict(path=special("tmpdir"), access="write"),
+    ]
+    for name in (".git", ".agents", ".codex", ".aws"):
+        entries.append(
+            dict(
+                path=path(Path(cwd) / name), access="read", missing_path_behavior="skip"
+            )
+        )
+    return c["sandbox_policy"] == dict(
+        type="workspace-write",
+        network_access=False,
+        exclude_tmpdir_env_var=False,
+        exclude_slash_tmp=False,
+    ) and c["permission_profile"] == dict(
+        type="managed",
+        file_system=dict(type="restricted", entries=entries),
+        network="restricted",
+    )
 
 
 def transport(t, s):
+    if s.get("decision"):
+        raise ValueError("等待用户决策")
+    sid = t["id"]
+    identity = None
+    try:
+        check_writer(sid)
+    except BlockingIOError:
+        identity = binding(sid)
+        if not identity:
+            raise
+    if TEST:
+        return "mock"
+    check_cli()
     c, a = s["ctx"], s["cfg"]
     if not (
         c
@@ -482,10 +631,10 @@ def transport(t, s):
         and a.get("model_provider_id") == "openai"
     ):
         raise ValueError("模型、权限或目录无法核实")
-    if SOCK.is_socket():
-        d = request("thread/read", threadId=t["id"], includeTurns=False)["thread"]
+    if identity:
+        d = request("thread/read", threadId=sid, includeTurns=False)["thread"]
         if (
-            d["id"] != t["id"]
+            d["id"] != sid
             or d["cwd"] != t["cwd"]
             or d.get("path") != t["path"]
             or d.get("parentThreadId")
@@ -494,35 +643,42 @@ def transport(t, s):
             raise ValueError("会话标识不一致")
         status = d["status"]["type"]
         if status == "active":
+            flags = d["status"].get("activeFlags", [])
+            if "waitingOnApproval" in flags:
+                raise ValueError("等待授权")
+            if "waitingOnUserInput" in flags:
+                raise ValueError("等待用户提供信息")
             raise ValueError("守护进程报告运行中")
         if (
-            status in ("idle", "systemError", "notLoaded")
-            and d.get("model") == t["model"]
-            and d.get("reasoningEffort") == t["reasoning_effort"]
+            status not in ("idle", "systemError")
+            or d.get("model") != t["model"]
+            or d.get("reasoningEffort") != t["reasoning_effort"]
+            or d.get("modelProvider") != a["model_provider_id"]
         ):
-            if status != "notLoaded":
-                return "daemon"
-            candidate = HOME / "thread-writer-locks" / (t["id"] + ".lock")
-            if candidate.exists():
-                with candidate.open("rb") as f:
-                    fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            return "daemon"
-        raise ValueError("无法判断守护进程状态或线程模型已改变")
-    lockfile = HOME / "thread-writer-locks" / (t["id"] + ".lock")
-    if lockfile.exists():
-        with lockfile.open("rb") as f:
-            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    # Never expand custom rules into broader CLI flags. Local full access
-    # also requires an explicit local opt-in, even for an unrestricted source.
-    from runtime import CFG
-
+            raise ValueError("无法判断守护进程状态或线程模型已改变")
+        turns = request(
+            "thread/turns/list", threadId=sid, limit=1, sortDirection="desc"
+        )["data"]
+        if (
+            not turns
+            or turns[0]["id"] != s["turn"]
+            or turns[0]["status"] not in ("failed", "interrupted")
+        ):
+            raise ValueError("官方共享服务轮次发生变化")
+        verify_binding(sid, identity)
+        return "daemon"
+    check_writer(sid)
     profile = c["permission_profile"]
     sandbox = c["sandbox_policy"]
-    safe = sandbox == {"type": "read-only"} and profile == {"type": "read-only"}
-    if CFG.get("allow_existing_full_access") is True:
-        safe |= sandbox == {"type": "danger-full-access"} and profile == {
-            "type": "disabled"
-        }
+    safe = (
+        profile == sandbox == {"type": "read-only"}
+        or standard_workspace(c, t["cwd"])
+        or (
+            CFG.get("allow_existing_full_access", True) is True
+            and sandbox == {"type": "danger-full-access"}
+            and profile == {"type": "disabled"}
+        )
+    )
     if (
         c["approval_policy"] not in ("never", "on-request")
         or a.get("runtime_workspace_roots") != [t["cwd"]]

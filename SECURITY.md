@@ -1,7 +1,11 @@
-# Security
+# 安全与隐私
 
-Schedule only workspaces you trust. A resumed turn may edit files and execute commands. Inspect the session's original permissions. A daemon-backed session can already have full access. The manager does not add approval bypass flags or grant additional access.
+只安排可信目录中的会话。管理器用只读 SQLite 连接和本机事件判断状态，调用官方 CLI 发送[固定继续指令](src/prompt.txt)及一次性标记。模型请求由 Codex 处理，可能使用网络、消耗额度、写文件或启动命令。管理器不读取登录凭据，不上传日志，不购买额度，不代答审批。
 
-Without the daemon, local execution requires a matching single workspace and recognized profile. The default fallback accepts only the exact read-only representation. The optional `allow_existing_full_access` setting is false by default. Enabling it permits reproduction of an already unrestricted local session after the stored and logged policies agree. This carries all risks of unsandboxed execution. Leave it disabled for normal use.
+完全权限会话在续跑时仍具有原权限。原生恢复命令不传入新的沙箱或审批设置。相较 v1，未设置偏好时可后台继承已经具有完全访问权的会话。要禁止此类无锁后台恢复，设置 `allow_existing_full_access` 为 `false`，如[保守配置示例](examples/config.json)。该设置不限制已由官方服务承载的完全权限会话。请勿调度任何你不愿自动执行的会话。
 
-Treat all local plans, logs and screenshots as private. Do not post them in issues. Report vulnerabilities privately through GitHub's Security tab if available, or request a private contact channel in a public issue without disclosing details. Include only synthetic reproductions. The maintained release line is 1.0.x.
+锁保护只覆盖同一用户和同一管理器状态目录。预检和执行之间状态可能改变，最终检查与官方接收请求也不是原子操作。避免在发起恢复的同时手动输入。请保护自己的 Linux 账户和软件安装目录。进程核验无法抵御已完全控制同一用户账户的攻击者。
+
+本地状态含标题、ID、目录、时间、进程归属和执行标记。配置、日志、截图及诊断输出均应保密。卸载保留这些记录。请使用合成示例报告问题。安全漏洞优先通过 GitHub Security 私下报告，若不可用请仅请求私下联系渠道，勿在公开 issue 披露敏感细节。
+
+The maintained line is 2.x. Use synthetic reports only. Never post session history, credentials, private paths or raw logs.

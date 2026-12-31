@@ -16,7 +16,7 @@ def main():
         prog="codex-resume",
         description="Schedule local Codex sessions. No command opens the GUI.",
     )
-    parser.add_argument("--version", action="version", version="%(prog)s 1.0.0")
+    parser.add_argument("--version", action="version", version="%(prog)s 2.0.0")
     subs = parser.add_subparsers(dest="action")
     for name in ("gui", "sessions", "plans"):
         subs.add_parser(name)
@@ -113,6 +113,7 @@ def main():
             parallel=a.parallel,
             outputs=[str(p.expanduser().resolve()) for p in a.output],
         )
+        print(E.preflight_text(list(plan["targets"].items())), file=sys.stderr)
         if a.action == "schedule":
             check_cli()
             print(E.create(plan))

@@ -97,7 +97,14 @@ GLib.timeout_add(350, confirm)
 w.submit.clicked()
 assert seen == ["确认续跑计划"] and w.selected and len(w.batches) == 2
 shot("tasks")
+key = w.selected
 GLib.timeout_add(200, confirm)
-w.cancel(False)
-assert E.load(w.selected)["status"] == "已取消"
+w.operation("cancel")
+assert E.load(key)["status"] == "已取消"
 print("PASS GTK selection, controls, calendar, preview, plan creation and cancellation")
+
+second = gui.Window()
+settle(0.5)
+second.reload_plans()
+assert len(second.batches) == 2 and second.cache[key]["status"] == "已取消"
+print("PASS GUI reopened with saved plans and history")

@@ -2,5 +2,6 @@
   "wait_hours": 5,
   "fallback_hours": 5,
   "buffer_minutes": 5,
+  "global_parallel": 4,
   "allow_existing_full_access": false
 }

@@ -13,7 +13,11 @@ if sys.argv[1:] == ["--version"]:
     sys.exit()
 home = Path(os.environ["CODEX_HOME"])
 assert home.name == "demo" and home.parent == Path.home()
-assert sys.argv[1:4] == ["-a", "on-request", "exec"] and "read-only" in sys.argv
+assert (
+    sys.argv[1:3] == ["exec", "resume"]
+    and "-s" not in sys.argv
+    and "-a" not in sys.argv
+)
 sid = sys.argv[-2]
 path = home / "sessions" / ("rollout-" + sid + ".jsonl")
 prompt = sys.stdin.read()

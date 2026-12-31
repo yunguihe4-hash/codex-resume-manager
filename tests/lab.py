@@ -49,8 +49,10 @@ assert (
 )
 (S.HOME / "sessions").mkdir(parents=True)
 db = sqlite3.connect(S.HOME / "state_5.sqlite")
-db.execute("""create table threads(id,name,title,cwd,rollout_path,source,model,reasoning_effort,
- approval_mode,sandbox_policy,updated_at_ms,updated_at,archived,thread_source,agent_path,attached_thread_parent_id)""")
+db.execute(
+    """create table threads(id,name,title,cwd,rollout_path,source,model,reasoning_effort,
+ approval_mode,sandbox_policy,updated_at_ms,updated_at,archived,thread_source,agent_path,attached_thread_parent_id)"""
+)
 
 
 def record(kind, at, **payload):
@@ -70,11 +72,11 @@ def add(name, state="quota", project=None, delay=0, demo=False):
     i = db.execute("select count(*) from threads").fetchone()[0] + 1
     sid = str(uuid.UUID(int=i))
     path = S.HOME / "sessions" / ("rollout-" + sid + ".jsonl")
-    work = (Path("/demo") if demo else home) / (
+    work = (home / "demo-projects" if demo else home) / (
         project or name.lower().replace(" ", "-")
     )
-    if not demo:
-        work.mkdir(exist_ok=True)
+    if work.is_relative_to(home):
+        work.mkdir(exist_ok=True, parents=True)
     stamp = int(time.time()) - i * 600
     policy = dict(type="read-only")
     db.execute(

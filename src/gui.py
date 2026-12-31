@@ -1,23 +1,16 @@
 #!/usr/bin/python3
 import datetime as dt
-import json
-import os
-import re
-import threading
-import time
-
+import os, sys, time, threading, json, re
 import gi
 
 gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Pango
-from gi.repository import Gtk as G
-
-import engine as E
+from gi.repository import Gtk as G, GLib, Gdk, Gio, GdkPixbuf, Pango
 import sessions as S
-from runtime import BASE, CFG, check_cli
-from sessions import STATUS, fmt
+import engine as E
+from sessions import BASE, CFG, fmt, STATUS
 
+ICON = (BASE if S.TEST else BASE.parent / "assets") / "icon.svg"
 TITLE = "Codex 续跑管理器"
 CSS = b"""
 window.main {background:#f3f6f8;color:#193044;}
@@ -193,12 +186,25 @@ def local(ts):
     return fmt(ts).replace(" ", "\n") if ts else "—"
 
 
+def badge(p):
+    state = E.display_state(p)
+    color = {
+        "续跑成功": "#087766",
+        "续跑失败": "#b32328",
+        "异常等待重试": "#b35212",
+        "执行结果待核验": "#b35212",
+        "已取消": "#637786",
+        "无需续跑": "#637786",
+    }.get(state, "#1162ab")
+    return f'<span weight="bold" foreground="{color}">{esc(state)}</span>'
+
+
 class Window(G.Window):
     def __init__(self):
-        super().__init__(title=TITLE)
+        super().__init__(title=TITLE + (" · 模拟环境" if S.TEST else ""))
         self.set_default_size(1500, 904)
         self.set_position(G.WindowPosition.CENTER)
-        self.set_icon_from_file(str(BASE.parent / "assets/icon.svg"))
+        self.set_icon_from_file(str(ICON))
         self.get_style_context().add_class("main")
         self.connect("destroy", lambda *_: G.main_quit())
         self.rows = []
@@ -215,15 +221,13 @@ class Window(G.Window):
         put(
             bar,
             G.Image.new_from_pixbuf(
-                GdkPixbuf.Pixbuf.new_from_file_at_scale(
-                    str(BASE.parent / "assets/icon.svg"), 45, 45, True
-                )
+                GdkPixbuf.Pixbuf.new_from_file_at_scale(str(ICON), 45, 45, True)
             ),
         )
         put(bar, label(self.get_title(), "brand"))
         put(bar, label("   本机时间 · " + S.ZONE_NAME + "", "note"), True)
         self.stack = G.Stack()
-        put(bar, G.StackSwitcher(stack=self.stack))
+        tabs = put(bar, G.StackSwitcher(stack=self.stack))
         put(
             bar,
             btn("使用说明", lambda: self.open_path(BASE.parent / "README.zh-CN.md")),
@@ -244,6 +248,18 @@ class Window(G.Window):
         self.connect("destroy", lambda *_: GLib.source_remove(self.clock_id))
         self.tick_id = GLib.timeout_add_seconds(3, self.tick)
         self.connect("destroy", lambda *_: GLib.source_remove(self.tick_id))
+
+    def lock_view(self):
+        selected = self.targets_selected()
+        if not selected:
+            return self.alert("请勾选批次或具体会话")
+        try:
+            self.dialog(
+                "会话锁详情",
+                E.preflight_text([(sid, t) for (_, sid), t in selected.items()], True),
+            )
+        except Exception as exc:
+            self.alert(str(exc))
 
     def open_path(self, path):
         if path.is_file():
@@ -313,10 +329,7 @@ class Window(G.Window):
         put(bar, btn("复制所选 ID", self.copy_ids))
         put(left, G.Separator())
         lower = put(left, box(False, 10))
-        self.inherit = put(lower, G.CheckButton(label="沿用原会话模型及配置"))
-        self.inherit.set_active(True)
-        self.model = put(lower, G.Entry(placeholder_text="模型 ID，保留原授权范围"))
-        self.model.set_width_chars(15)
+        put(lower, label("沿用原模型与权限", "note"))
         self.outputs = put(
             lower,
             G.Entry(placeholder_text="共享输出路径（选填，多条用分号隔开）"),
@@ -383,7 +396,13 @@ class Window(G.Window):
             "备用等待时长（小时）",
             spin(CFG["fallback_hours"], 0.001, 8760, 0.5, 3),
         )
-        self.parallel = setting("parallel", "同时续跑任务数", spin(1, 1, 1))
+        self.parallel = setting("parallel", "本批次最大同时续跑任务数", spin(1, 1, 1))
+        line = put(pane, box(False, 6))
+        put(line, label("全局最大并行任务数"), True)
+        self.limit_note = put(line, label("", "teal"))
+        self.limit = put(line, spin(E.global_limit(), 1, 1000000))
+        self.limit.connect("value-changed", lambda *_: self.limit_note.set_text(""))
+        put(line, btn("保存", self.save_limit))
         self.hint = put(pane, label("", "note"))
         self.hint.set_line_wrap(True)
         self.hint.set_max_width_chars(32)
@@ -409,11 +428,8 @@ class Window(G.Window):
         task_scroll.set_size_request(-1, 86)
         self.expand.add(task_scroll)
         self.expand.connect("notify::expanded", lambda *_: self.update_preview())
-        for field in (self.mode, self.timing, self.inherit):
-            field.connect(
-                "toggled" if field == self.inherit else "changed",
-                lambda *_: self.adjust(),
-            )
+        for field in (self.mode, self.timing):
+            field.connect("changed", lambda *_: self.adjust())
         for field in (
             self.wait,
             self.fallback,
@@ -426,9 +442,8 @@ class Window(G.Window):
         for sig in ("day-selected", "month-changed"):
             self.calendar.connect(sig, lambda *_: self.change_date())
         self.outputs.connect("changed", lambda *_: self.update_preview())
-        self.model.connect("changed", lambda *_: self.update_preview())
         buttons = put(pane, box())
-        put(buttons, btn("查看计划摘要", lambda: self.preview(False)))
+        put(buttons, btn("预检与计划摘要", lambda: self.preview(False)))
         self.submit = put(
             buttons, btn("创建续跑计划", lambda: self.preview(True), True), True
         )
@@ -437,7 +452,7 @@ class Window(G.Window):
 
     def change_date(self):
         year, month, day = self.calendar.get_date()
-        self.date.set_label(f"{year:04}-{month + 1:02}-{day:02}   ▾")
+        self.date.set_label(f"{year:04}-{month+1:02}-{day:02}   ▾")
         self.update_preview()
 
     def manual_time(self):
@@ -459,8 +474,7 @@ class Window(G.Window):
         self.lines["date"].set_visible(manual)
         self.lines["buffer"].set_visible(auto or loop)
         self.lines["fallback"].set_visible(auto or loop)
-        self.strategy.set_visible(loop)
-        self.model.set_visible(not self.inherit.get_active())
+        self.strategy.set_visible(True)
         self.count()
 
     def page_changed(self, *_):
@@ -511,6 +525,16 @@ class Window(G.Window):
             return False
         self.refreshing = False
         self.refreshbtn.set_sensitive(True)
+        if not S.TEST:
+            with (E.LOG / "desktop.log").open("a") as f:
+                print(
+                    fmt(time.time()),
+                    "history_ready",
+                    len(items),
+                    "error",
+                    bool(error),
+                    file=f,
+                )
         if error:
             # Keep the previous snapshot and selections. Never open a modal
             # dialog as a side effect of completing a background read.
@@ -564,8 +588,7 @@ class Window(G.Window):
                                 title,
                                 sid,
                                 cwd,
-                                t.get("reason")
-                                or STATUS[state] + "  " + fmt(t["updated"]),
+                                STATUS[state] + "  " + fmt(t["updated"]),
                                 "额度刷新边界  " + fmt(t["reset"]),
                             ]
                         )
@@ -593,7 +616,7 @@ class Window(G.Window):
         self.summary.set_text(
             f"共 {len(self.rows)} 个主会话    已选 {n}    额度中断 {limited}"
         )
-        self.lines["parallel"].set_visible(n > 1)
+        self.parallel.set_sensitive(n > 1)
         if self.parallel.get_adjustment().get_upper() != max(n, 1):
             self.parallel.set_range(1, max(n, 1))
         self.expand.set_visible(n > 1)
@@ -613,14 +636,14 @@ class Window(G.Window):
         self.overview.set_text(self.mode.get_active_text() + f"   ·   {n} 个任务")
         self.first_label.set_text("预计首次检查   ·   " + self.timing.get_active_text())
         self.expand.set_visible(n > 1)
-        self.strategy.set_visible(looping)
+        self.strategy.set_visible(True)
         try:
             # A virtual row previews the settings before selection. It cannot be submitted.
             p = self.build(now, display=True)
             entries = list(p["targets"].values())
             self.overview.set_text(
                 self.mode.get_active_text()
-                + f"  ·  {n} 个任务  ·  同时 {p['parallel'] if n else 0} 个"
+                + f'  ·  {n} 个任务  ·  同时 {p["parallel"] if n else 0} 个'
             )
             if any(t["warning"] for t in entries):
                 hint = "注意：指定时间早于额度恢复。届时先检查，额度仍不足时延后调用。"
@@ -643,7 +666,7 @@ class Window(G.Window):
             days, h = divmod(h, 24)
             prefix = f"{days} 天 " if days else ""
             self.countdown.set_text(
-                f"距首次检查   {prefix}{h:02}:{rem // 60:02}:{rem % 60:02}"
+                f"距首次检查   {prefix}{h:02}:{rem//60:02}:{rem%60:02}"
             )
             resets = sorted(
                 set(t["reset"] for t in entries if t.get("reset") and t["reset"] > now)
@@ -651,12 +674,16 @@ class Window(G.Window):
             display = fmt(resets[0]) if resets else "未识别"
             if len(resets) > 1:
                 display += " 等"
-            suffix = f"延迟 {p['buffer'] // 60} 分钟" if how == 1 else "首次无延迟"
+            suffix = f'延迟 {p["buffer"]//60} 分钟' if how == 1 else "首次无延迟"
             self.reset_label.set_text(f"额度刷新   {display}   ·   {suffix}")
             if looping:
                 self.strategy.set_text(
                     "再次耗尽后按刷新时间加 %d 分钟恢复，未知时从耗尽起等待 %g 小时。"
                     % (p["buffer"] // 60, p["fallback"] / 3600)
+                )
+            else:
+                self.strategy.set_text(
+                    "单次保留一次有效续跑。锁冲突时排队，已产生工作后不再自动发起。"
                 )
             if (
                 self.expand.get_expanded()
@@ -757,11 +784,6 @@ class Window(G.Window):
             outputs=outputs,
             now=now,
         )
-        if not self.inherit.get_active():
-            model = self.model.get_text().strip()
-            if not re.fullmatch("[A-Za-z0-9][A-Za-z0-9._-]{0,95}", model):
-                raise ValueError("请输入有效模型 ID")
-            p["override"] = model
         return p
 
     def describe(self, p):
@@ -770,7 +792,7 @@ class Window(G.Window):
             "批次  "
             + p["id"]
             + "     "
-            + p["status"]
+            + E.display_state(p)
             + "     "
             + ("循环续跑" if p["loop"] else "单次续跑"),
             "创建  "
@@ -779,12 +801,14 @@ class Window(G.Window):
             + fmt(first)
             + "     最近唤醒  "
             + fmt(p["actual"]),
-            "目标 %d 个    同时续跑 %d 个    额度恢复后延迟 %d 分钟"
+            "目标 %d 个    批次并行 %d 个    额度恢复后延迟 %d 分钟"
             % (len(p["targets"]), p["parallel"], p["buffer"] // 60),
             "模型  "
             + p.get("override", "沿用原会话")
             + "    权限沿用原会话，不扩大授权范围。",
         ]
+        if p.get("override"):
+            txt.append("旧计划如要求更换模型，将停止执行。请核验后使用原模型重建。")
         if p.get("problem"):
             txt.append(p["problem"])
         if any(t.get("warning") for t in p["targets"].values()):
@@ -792,6 +816,8 @@ class Window(G.Window):
                 0,
                 "⚠ 指定检查早于已知额度恢复时间。到时仅检查，仍受限的会话会延后调用。",
             )
+        if not p["loop"] and all("starts" in t for t in p["targets"].values()):
+            txt.append("单次保留一次有效续跑。未产生工作的额度拒绝将等待新窗口。")
         if p["loop"]:
             txt.append(
                 "再次耗尽后优先使用新刷新时间。无法识别时从耗尽起等待 %g 小时。"
@@ -804,11 +830,70 @@ class Window(G.Window):
         txt.append("正常结束仅表示该会话本轮结束，项目是否通过验收需另行核实。")
         for sid, t in p["targets"].items():
             policy = json.loads(t["policy"] or "{}").get("type", "未知")
+            if (
+                t.get("pending")
+                and t.get("waiting_for", t.get("error_stage")) == "codex_writer_lock"
+            ):
+                txt.append(
+                    "原终端可能仍持有会话写锁。确认没有任务在运行后，可正常退出该会话，让后台按时重试。"
+                )
+            if t.get("waiting_for") in E.SESSION_WAITS:
+                txt.append(
+                    "首次等待 "
+                    + fmt(t.get("waiting_since"))
+                    + "    锁持有 PID "
+                    + str(t.get("lock_pid") or "未知")
+                    + "    等待检查 "
+                    + str(t.get("wait_checks", 0))
+                    + " 次    间隔 "
+                    + str(t.get("wait_delay", 5))
+                    + " 秒"
+                )
+            if t.get("inflight"):
+                txt.append(
+                    "执行实例 "
+                    + str(E.run_id(t) or "旧版，无法单独停止")
+                    + "    PID "
+                    + str(E.live_pid(sid, t) or "待核验")
+                )
             txt.extend(
                 [
                     "",
-                    t["name"] + "    " + t["result"] + "    已续跑 %d 次" % t["count"],
+                    t["name"] + "    最近结果  " + t["result"],
                     sid + "    " + str(t["model"]),
+                    (
+                        "检查 {checks}    异常重试 {retries}    CLI 尝试 {attempts}    启动 {starts}    有效续跑 {count}    成功 {successes}".format(
+                            **t
+                        )
+                        if not t.get("legacy_count")
+                        else "旧版计数  "
+                        + str(t["count"])
+                        + "（未区分实际启动与有效续跑）"
+                    ),
+                    "失败原因  "
+                    + (
+                        t["result"]
+                        if t["result"].startswith(
+                            (
+                                "其他异常",
+                                "续跑失败",
+                                "执行结果待核验",
+                                "再次额度耗尽",
+                                "状态无法确认",
+                            )
+                        )
+                        else "—"
+                    ),
+                    "最近异常  "
+                    + t.get("error_stage", "")
+                    + "  "
+                    + t.get("last_error", "—")
+                    + "    下次重试  "
+                    + fmt(
+                        t.get("next_at")
+                        if t.get("pending") and t.get("retry_since")
+                        else None
+                    ),
                     "预计首次  "
                     + fmt(t["first_due"])
                     + "     下一次  "
@@ -823,7 +908,7 @@ class Window(G.Window):
                     t["cwd"]
                     + "    "
                     + (
-                        "原会话具有完全访问权限"
+                        "原会话具有完全访问权限，命令可能改动项目之外的文件"
                         if policy == "disabled"
                         else str(policy)
                     ),
@@ -838,7 +923,29 @@ class Window(G.Window):
         if accept:
             d.add_button(accept, G.ResponseType.OK)
         view = textview()
-        view.get_buffer().set_text(msg)
+        buf = view.get_buffer()
+        buf.set_text(msg)
+        for index, line in enumerate(msg.split("\n")):
+            if not line.startswith("方式  "):
+                continue
+            color = (
+                "#b35212"
+                if "需先退出" in line
+                else (
+                    "#1162ab"
+                    if "正在执行" in line
+                    else (
+                        "#637786"
+                        if "无需续跑" in line
+                        else "#087766" if "预计可用" in line else "#b32328"
+                    )
+                )
+            )
+            tag = buf.create_tag(None, foreground=color, weight=Pango.Weight.BOLD)
+            begin = buf.get_iter_at_line(index)
+            end = begin.copy()
+            end.forward_to_line_end()
+            buf.apply_tag(tag, begin, end)
         put(d.get_content_area(), scroll(view), True)
         d.show_all()
         yes = d.run() == G.ResponseType.OK
@@ -849,7 +956,11 @@ class Window(G.Window):
         try:
             p = self.build()
             warning = any(t["warning"] for t in p["targets"].values())
-            message = self.describe(p)
+            try:
+                check = E.preflight_text(list(p["targets"].items()))
+            except Exception as exc:
+                check = "无人值守预检不可用，请先核实。" + E.summary(exc)
+            message = check + "\n\n" + self.describe(p)
             if p["kind"] == "wait" or any(
                 t["basis"] == "备用等待" for t in p["targets"].values()
             ):
@@ -862,56 +973,346 @@ class Window(G.Window):
                 ("仍按指定时间检查" if warning else "确认创建") if create else None,
             ):
                 # Duration plans start on confirmation. Absolute deadlines stay fixed.
-                p = self.build()
-                check_cli()
+                confirmed = self.build()
+                if list(confirmed["targets"]) != list(p["targets"]):
+                    raise ValueError("确认期间选中会话发生变化，请重新预检。")
                 self.selected = E.create(p)
                 self.clear()
-                self.reload_plans()
+                self.reload_plans(self.selected)
                 self.stack.set_visible_child_name("plans")
         except Exception as e:
             self.alert("无法创建计划\n" + str(e))
 
+    actions = {
+        "cancel": "取消所选任务的未来续跑",
+        "stop": "停止所选任务的当前续跑",
+        "finish": "彻底停止所选任务",
+        "restore": "恢复所选任务的续跑计划",
+    }
+
+    def save_limit(self):
+        try:
+            self.limit.update()
+            E.set_limit(self.limit.get_value_as_int())
+            self.capacity.set_text(E.overview(E.plans()))
+            self.limit_note.set_text("已保存")
+        except Exception as exc:
+            self.alert(str(exc))
+
     def manage(self):
-        page = box(True, 12, True)
+        page = box(True, 10, True)
         bar = put(page, box())
-        put(bar, label("续跑批次", "section"), True)
+        put(bar, label("续跑批次", "section"))
+        self.capacity = put(bar, label(E.overview(E.plans()), "teal"), True)
+        put(bar, btn("会话锁详情", self.lock_view))
         put(bar, btn("查看计划", lambda: self.display("plan")))
         put(bar, btn("查看当前状态", lambda: self.display("state")))
         put(bar, btn("查看执行日志", lambda: self.display("log")))
         put(bar, btn("打开日志目录", lambda: self.open_path(E.LOG)))
-        self.batches = G.ListStore(*([str] * 8))
+        self.cache = {}
+        self.syncing = False
+        self.batches = G.TreeStore(*([str] * 10), bool, bool)
         self.table = G.TreeView(model=self.batches)
+        self.table.set_enable_search(False)
+        self.table.set_rubber_banding(True)
+        check = G.CellRendererToggle()
+        check.connect(
+            "toggled",
+            lambda _, path: self.toggle_plan(G.TreePath.new_from_string(path)),
+        )
+        self.check_col = G.TreeViewColumn("选择", check, active=10, inconsistent=11)
+        self.table.append_column(self.check_col)
         for n, (title, width) in enumerate(
             zip(
                 [
-                    "批次 / 模式",
-                    "目标会话",
+                    "批次 / 会话",
+                    "项目 / 原工作目录",
                     "创建时间",
-                    "下次检查",
+                    "下一次检查",
                     "最近检查",
                     "状态",
-                    "续跑次数",
+                    "有效次数",
+                    "PID",
                 ],
-                [168, 210, 165, 165, 165, 112, 90],
+                [218, 270, 129, 129, 129, 190, 85, 92],
             )
         ):
-            column(self.table, title, n, width, False, n == 1)
-        self.table.get_selection().connect("changed", self.pick)
+            column(self.table, title, n, width, n in (1, 5), n == 1)
+        self.table.set_expander_column(self.table.get_column(1))
+        sel = self.table.get_selection()
+        sel.set_mode(G.SelectionMode.MULTIPLE)
+        sel.connect("changed", self.pick)
+        self.table.connect("button-press-event", self.context_menu)
         put(page, scroll(self.table), True)
         self.details = textview()
         self.detail_scroller = put(page, scroll(self.details), True)
         bar = put(page, box())
-        put(
-            bar,
-            label(
-                "取消未来续跑会保留进行中的工作。停止当前续跑仅针对本批次客户端及可验证的轮次。",
-                "note",
-            ),
-            True,
+        self.selection_note = put(
+            bar, label("展开批次后勾选会话，选择批次将包含全部会话。", "note"), True
         )
-        put(bar, btn("取消未来续跑", lambda: self.cancel(False)))
-        put(bar, btn("停止当前续跑", lambda: self.cancel(True)))
+        self.buttons = {}
+        for action, caption in self.actions.items():
+            b = put(bar, btn(caption, lambda a=action: self.operation(a)))
+            self.buttons[action] = b
+            b.set_sensitive(False)
         return page
+
+    def toggle_plan(self, path):
+        sel = self.table.get_selection()
+        row = self.batches[path]
+        if row[9] and row.parent[10]:
+            # Deselecting one member of a selected batch retains its siblings.
+            sel.unselect_path(row.parent.path)
+            for sibling in row.parent.iterchildren():
+                if sibling[9] != row[9]:
+                    sel.select_path(sibling.path)
+            sel.unselect_path(path)
+        elif row[10]:
+            sel.unselect_path(path)
+            for child in row.iterchildren():
+                sel.unselect_path(child.path)
+        else:
+            sel.select_path(path)
+
+    def context_menu(self, tree, event):
+        hit = tree.get_path_at_pos(int(event.x), int(event.y))
+        if not hit:
+            return False
+        path, col = hit[:2]
+        if event.button == 1 and col == self.check_col:
+            self.toggle_plan(path)
+            return True
+        if event.button != 3:
+            return False
+        sel = tree.get_selection()
+        if not self.batches[path][10]:
+            sel.unselect_all()
+            sel.select_path(path)
+        menu = G.Menu()
+        for action, caption in self.actions.items():
+            item = G.MenuItem(label=caption)
+            item.set_sensitive(self.buttons[action].get_sensitive())
+            item.connect("activate", lambda _, a=action: self.operation(a))
+            menu.append(item)
+        self.popup = menu
+        menu.show_all()
+        menu.popup_at_pointer(event)
+        return True
+
+    def selected_rows(self):
+        model, paths = self.table.get_selection().get_selected_rows()
+        return [(model[x][8], model[x][9]) for x in paths]
+
+    def targets_selected(self):
+        items = {}
+        for key, sid in self.selected_rows():
+            p = self.cache[key]
+            for k in ([sid] if sid else p["targets"]):
+                items[key, k] = p["targets"][k]
+        return items
+
+    def pick(self, sel):
+        if self.syncing:
+            return
+        chosen = self.targets_selected()
+        for row in self.batches:
+            key = row[8]
+            n = 0
+            for child in row.iterchildren():
+                active = (key, child[9]) in chosen
+                if child[10] != active:
+                    child[10] = active
+                n += active
+            row[10] = n == len(self.cache[key]["targets"])
+            row[11] = 0 < n < len(self.cache[key]["targets"])
+        keys = {key for key, _ in chosen}
+        self.selected = next(iter(keys)) if len(keys) == 1 else None
+        enabled = set()
+        for (key, sid), t in chosen.items():
+            enabled.update(E.available(self.cache[key], t))
+        for action, b in self.buttons.items():
+            b.set_sensitive(action in enabled)
+        self.selection_note.set_text(
+            f"已选 {len(keys)} 个批次中的 {len(chosen)} 个会话"
+            if chosen
+            else "勾选会话，或选择整个批次。"
+        )
+        if chosen:
+            self.set_details(
+                "\n\n".join(
+                    self.describe(
+                        dict(
+                            p,
+                            targets={
+                                k: t
+                                for k, t in p["targets"].items()
+                                if (key, k) in chosen
+                            },
+                        )
+                    )
+                    for key, p in self.cache.items()
+                    if key in keys
+                )
+            )
+        else:
+            self.set_details(
+                "展开批次可查看每个会话。勾选或按 Ctrl 多选，右键可管理选中任务。"
+            )
+
+    def row_data(self, p, sid=""):
+        ts = [p["targets"][sid]] if sid else list(p["targets"].values())
+        first = ts[0]
+        pids = [
+            str(pid)
+            for k, t in p["targets"].items()
+            if (not sid or sid == k) and (pid := E.live_pid(k, t))
+        ]
+        status = esc(first["result"]) if sid else badge(p)
+        if sid and first.get("inflight") and not E.run_id(first):
+            status += " · 旧版实例"
+        return [
+            sid
+            or p["id"]
+            + "\n"
+            + ("循环" if p["loop"] else "单次")
+            + f' · 并行 {p["parallel"]}',
+            (
+                pair(first["name"], first["cwd"])
+                if len(ts) == 1
+                else pair(first["name"] + f" 等 {len(ts)} 个", "展开查看各工作目录")
+            ),
+            local(p["created"]),
+            local(
+                min(
+                    (t["next_at"] for t in ts if t.get("pending") and t.get("next_at")),
+                    default=None,
+                )
+            ),
+            local(max((t.get("checked") or 0 for t in ts), default=0)),
+            status,
+            str(sum(t["count"] for t in ts)),
+            ", ".join(pids) or "—",
+            p["id"],
+            sid,
+        ]
+
+    def reload_plans(self, focus=None):
+        rows = E.plans()
+        selected = self.selected_rows() if not focus else [(focus, "")]
+        self.capacity.set_text(E.overview(rows))
+        self.syncing = True
+        try:
+            self.cache = {p["id"]: p for p in rows}
+            tree = self.table
+            sel = tree.get_selection()
+            model = self.batches
+            layout = [(r[8], [c[9] for c in r.iterchildren()]) for r in model]
+            rebuild = layout != [(p["id"], list(p["targets"])) for p in rows]
+            if rebuild:
+                expanded = {r[8] for r in model if tree.row_expanded(r.path)}
+                model.clear()
+            if focus:
+                sel.unselect_all()
+            for i, p in enumerate(rows):
+                for j, sid in enumerate(["", *p["targets"]]):
+                    data = self.row_data(p, sid)
+                    if rebuild:
+                        it = model.append(
+                            None if not sid else parent, data + [False, False]
+                        )
+                        if not sid:
+                            parent = it
+                        path = model.get_path(it)
+                    else:
+                        row = model[(i, j - 1) if sid else i]
+                        for col, val in enumerate(data):
+                            if row[col] != val:
+                                row[col] = val
+                        path = row.path
+                    if j == 1 and rebuild and p["id"] in expanded:
+                        tree.expand_row(model[i].path, False)
+                    if (rebuild or focus) and (p["id"], sid) in selected:
+                        if sid:
+                            tree.expand_row(model[i].path, False)
+                        sel.select_path(path)
+        finally:
+            self.syncing = False
+        self.pick(sel)
+
+    def operation(self, action):
+        chosen = self.targets_selected()
+        groups = {}
+        lines = []
+        for (key, sid), t in chosen.items():
+            p = self.cache[key]
+            applicable = action in E.available(p, t)
+            pid = E.live_pid(sid, t)
+            if applicable:
+                groups.setdefault(key, {})[sid] = (E.run_id(t), t.get("generation", 0))
+            lines.extend(
+                [
+                    "",
+                    t["name"] + ("" if applicable else "（当前状态不适用，将跳过）"),
+                    f"批次 {key}    会话 {sid}",
+                    t["cwd"],
+                    f'状态 {t["result"]}    PID {pid or "—"}    实例 {E.run_id(t) or "—"}',
+                ]
+            )
+            if pid and action in ("stop", "finish"):
+                try:
+                    if (t.get("inflight") or {}).get("transport") == "daemon":
+                        meta = S.catalog().get(sid)
+                        if meta and E.foreground(meta["path"], t["inflight"]["offset"]):
+                            lines.append(
+                                "检测到未结束的远端工具调用，将保留相关计算和客户端。"
+                            )
+                    kids = E.children(pid)
+                    if kids:
+                        lines.append(
+                            "检测到子进程 PID "
+                            + ", ".join(map(str, kids))
+                            + "，存在关联计算时保留进程。"
+                        )
+                    if not E.run_id(t):
+                        lines.append("旧版实例无法定向停止，仅取消未来计划。")
+                except Exception:
+                    lines.append("进程归属待核验，将保留无法确认的实例。")
+        if not groups:
+            return
+        effects = {
+            "cancel": "取消未来调度、排队和重试。当前轮次继续运行。",
+            "stop": "停止选定的本轮自动续跑。单次任务保持停止，循环任务等待原计划的下一次安全检查。",
+            "finish": "先取消未来调度、排队和重试，再停止选定的本轮自动续跑。",
+            "restore": "核对原轮次、目录、权限、额度及执行凭据。已手动继续、已完成或归属不清的任务不恢复。",
+        }
+        msg = (
+            f"选中 {len(chosen)} 个会话，本次操作涉及 {sum(map(len,groups.values()))} 个。\n"
+            + effects[action]
+        )
+        if action in ("stop", "finish"):
+            msg += "\n中止轮次可能影响关联的前台命令。发现未结束的工具调用、子进程或归属不明时保留进程，等待核验。"
+        msg += "\n保留历史、分析结果和独立计算。不影响未选任务、手动 Codex 或已提交的 SLURM 作业。\n" + "\n".join(
+            lines
+        )
+        if not self.dialog(
+            self.actions[action],
+            msg,
+            {"cancel": "确认取消未来续跑", "restore": "确认恢复"}.get(
+                action, "确认停止"
+            ),
+        ):
+            return
+        errors = []
+        for key, targets in groups.items():
+            try:
+                changed = E.control(key, action, targets)
+                if len(changed) != len(targets):
+                    errors.append(key + " 部分目标状态已改变，已跳过。")
+            except Exception as exc:
+                errors.append(key + " " + str(exc))
+        self.reload_plans()
+        if errors:
+            self.alert("\n".join(errors))
 
     def set_details(self, text):
         buf = self.details.get_buffer()
@@ -929,61 +1330,6 @@ class Window(G.Window):
 
             GLib.idle_add(restore)
 
-    def pick(self, sel):
-        model, it = sel.get_selected()
-        if it is not None:
-            self.selected = model[it][7]
-            self.set_details(self.describe(E.load(self.selected)))
-
-    def reload_plans(self):
-        plans = E.plans()
-        key = self.selected
-        if not plans:
-            self.batches.clear()
-            self.selected = None
-            self.set_details(
-                "暂无续跑计划。请在「配置续跑」中选择会话，查看摘要后创建计划。"
-            )
-            return
-        idx = 0
-        data = []
-        for n, p in enumerate(plans):
-            if p["id"] == key:
-                idx = n
-            ts = list(p["targets"].values())
-            pending = [
-                t["next_at"] for t in ts if t.get("pending") and t.get("next_at")
-            ]
-            data.append(
-                (
-                    p["id"] + "\n" + ("循环" if p["loop"] else "单次"),
-                    ts[0]["name"] + (" 等 %d 个" % len(ts) if len(ts) > 1 else ""),
-                    fmt(p["created"]),
-                    fmt(min(pending, default=None)),
-                    fmt(max((t.get("checked") or 0 for t in ts), default=0)),
-                    p["status"],
-                    str(sum(t["count"] for t in ts)),
-                    p["id"],
-                )
-            )
-        # Most refreshes only change counters. Keep the selected row, scroll
-        # position and keyboard cursor instead of clearing the whole model.
-        same = [r[7] for r in self.batches] == [r[7] for r in data]
-        if same:
-            for row, record in zip(self.batches, data):
-                for i, value in enumerate(record):
-                    if row[i] != value:
-                        row[i] = value
-        else:
-            self.batches.clear()
-            for record in data:
-                self.batches.append(record)
-        sel = self.table.get_selection()
-        path = G.TreePath.new_from_indices([idx])
-        if not sel.path_is_selected(path):
-            sel.select_path(path)
-        self.set_details(self.describe(plans[idx]))
-
     def tick(self):
         if (
             self.stack.get_visible_child_name() != "plans"
@@ -993,8 +1339,13 @@ class Window(G.Window):
         ):
             return True
         try:
-            key = tuple(
-                sorted((x.name, x.stat().st_mtime_ns) for x in E.PLANS.glob("*.json"))
+            key = (
+                E.global_limit(),
+                tuple(
+                    sorted(
+                        (x.name, x.stat().st_mtime_ns) for x in E.PLANS.glob("*.json")
+                    )
+                ),
             )
             if key != getattr(self, "stamp", None):
                 self.reload_plans()
@@ -1010,9 +1361,17 @@ class Window(G.Window):
         p = E.load(self.selected)
         if what == "log":
             f = E.LOG / (p["id"] + ".jsonl")
-            return self.dialog(
-                "执行日志", f.read_text() if f.exists() else "暂无执行记录"
-            )
+            chosen = self.targets_selected()
+            entries = []
+            if f.exists():
+                for row in f.read_text().splitlines():
+                    if not row.strip():
+                        continue
+                    rec = json.loads(row)
+                    if rec.get("sid") and (self.selected, rec["sid"]) not in chosen:
+                        continue
+                    entries.append(json.dumps(rec, ensure_ascii=False, indent=2))
+            return self.dialog("执行日志", "\n\n".join(entries) or "暂无执行记录")
         msg = self.describe(p)
         if what == "state":
             msg += "\n\n系统状态\n"
@@ -1034,30 +1393,14 @@ class Window(G.Window):
                 msg += "批次已停止。"
         self.dialog("计划详情" if what == "plan" else "当前状态", msg)
 
-    def cancel(self, stop):
-        if not self.selected:
-            return self.alert("请先选择一个批次")
-        p = E.load(self.selected)
-        if p["status"] not in E.ACTIVE:
-            return self.alert("此计划已经结束")
-        if stop and p["status"] == "等待中":
-            return self.alert("当前没有运行中的续跑，请使用「取消未来续跑」。")
-        title = "停止当前续跑并取消后续" if stop else "取消未来续跑"
-        if self.dialog(
-            title,
-            self.describe(p) + "\n\n不会撤销已提交到外部系统的工作。",
-            "确认" + title,
-        ):
-            try:
-                E.cancel(self.selected, stop)
-            except Exception as e:
-                self.alert(str(e))
-            self.reload_plans()
-
 
 def main():
     GLib.set_prgname("codex-resume")
     GLib.set_application_name(TITLE)
     style()
-    _window = Window()
+    window = Window()
     G.main()
+
+
+if __name__ == "__main__":
+    main()

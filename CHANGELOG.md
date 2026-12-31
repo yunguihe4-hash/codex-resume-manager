@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.0.0 · 2026-12-30
+
+- Verify the official 0.180.0 shared writer and resume through the original server. Queue independent writers until release.
+- Add per-session controls, global and per-batch concurrency, preflight, crash recovery and adaptive waiting. Pure quota denials preserve a single effective run.
+- Breaking change: model overrides are removed. Recreate pending plans that requested another model. The original authorization is inherited, including previously unrestricted sessions. Set `allow_existing_full_access` to false to block unrestricted local fallback.
+- Keep existing public state paths, timer names and history. Close the old GUI and let active workers finish before upgrading.
+
 ## 1.0.0 · 2026-12-29
 
-First public release. Includes the GTK session browser, command-line scheduling, per-session reset detection, single and looping modes, workspace locks, persistent user timers, local logs, desktop installation and isolated regression tests. See [compatibility](README.md#privacy-and-compatibility).
+First public release. Includes the GTK session browser, command-line scheduling, per-session reset detection, single and looping modes, workspace locks, persistent user timers, local logs, desktop installation and isolated regression tests. See [compatibility](README.md).

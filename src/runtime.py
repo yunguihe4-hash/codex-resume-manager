@@ -10,6 +10,10 @@ BASE = Path(__file__).resolve().parent
 USER = Path.home()
 DATA = USER / ".local/state/codex-resume-manager"
 CONFIG = USER / ".config/codex-resume-manager/config.json"
+TEST = (BASE / "mock-only").is_file()
+if TEST:
+    DATA = BASE
+    CONFIG = BASE / "config.json"
 CFG = dict(wait_hours=5, fallback_hours=5, buffer_minutes=5)
 if CONFIG.is_file():
     CFG.update(json.loads(CONFIG.read_text()))
@@ -24,6 +28,8 @@ HOME = (
     .expanduser()
     .resolve()
 )
+if TEST:
+    HOME = BASE / "fake-home"
 os.environ["CODEX_HOME"] = str(HOME)
 candidates = [USER / ".local/bin/codex", HOME / "packages/standalone/current/bin/codex"]
 exe = (
@@ -51,3 +57,6 @@ def check_cli():
         raise ValueError(
             "Unsupported Codex CLI. Expected codex-cli 0.180.0. Resume disabled."
         )
+
+
+CFG["codex"] = str(CODEX)
